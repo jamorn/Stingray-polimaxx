@@ -63,6 +63,13 @@ function drawLogoSet(
   ctx.font = "bold 38px Arial";
   ctx.fillText("POLYETHYLENE", 0, 105);
 
+  // Extra brand line carried over from ref1. Always brand-orange and heavier
+  // weight, so it reads as a solid brand tag beneath POLYETHYLENE (on the
+  // white-on-black glow mask this still renders orange, matching the artwork).
+  ctx.fillStyle = BRAND.orange;
+  ctx.font = "900 56px Arial";
+  ctx.fillText("IRPC", 0, 178);
+
   ctx.restore();
 }
 
