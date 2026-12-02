@@ -15,6 +15,14 @@ export class OrbitInput {
     orbitRotation = { x: 0.2, y: 0 };
     zoom = 110;
 
+    /**
+     * Optional listener fired whenever the orbit/zoom values change through
+     * user interaction (drag, pinch, wheel). Used to keep the lil-gui
+     * "Camera & Fog" sliders in sync without polling every frame. Drawing the
+     * GUI itself never triggers this (GUI changes call updateCamera directly).
+     */
+    onChange: (() => void) | null = null;
+
     private readonly pointers = new Map<number, { x: number; y: number }>();
     private lastPos = { x: 0, y: 0 };
     private initialPinchDist = 0;
@@ -87,11 +95,19 @@ export class OrbitInput {
         }
 
         this.updateCamera();
+        this.onChange?.();
     };
 
     private readonly onPointerUp = (e: PointerEvent): void => {
         this.pointers.delete(e.pointerId);
         if (this.pointers.size < 2) this.initialPinchDist = 0;
+        // FIX 4: If one finger of a pinch lifts, re-seed `lastPos` to the
+        // remaining finger so the next single-finger drag doesn't jump by the
+        // stale gap between the old pointer and the remaining one.
+        if (this.pointers.size === 1) {
+            const remaining = this.pointers.values().next().value;
+            if (remaining) this.lastPos = { x: remaining.x, y: remaining.y };
+        }
     };
 
     private readonly onWheel = (e: WheelEvent): void => {
@@ -101,6 +117,7 @@ export class OrbitInput {
             MAX_ZOOM,
         );
         this.updateCamera();
+        this.onChange?.();
     };
 
     updateCamera(): void {

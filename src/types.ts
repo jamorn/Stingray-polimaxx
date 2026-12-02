@@ -75,6 +75,21 @@ export interface StingrayConfig {
   // Separation (boid-like avoidance)
   separationDist: number;
   separationForce: number;
+
+  // Bat echolocation (forward-sensing reciprocal avoidance).
+  // Unlike `separation*` (omni-directional, only reacts once rays are already
+  // close) this models a forward detection cone: rays "see" neighbours ahead
+  // and steer around them well before any physical overlap.
+  /** Master switch. When false the forward-avoidance pass is skipped entirely. */
+  enableBatEcholocation: boolean;
+  /** Half-angle of the detection cone in radians (PI/3 = 60° full cone). */
+  echolocationConeAngle: number;
+  /** Forward detection range in world units. */
+  echolocationRange: number;
+  /** Peak steering weight, scaled by quadratic urgency (near = stronger). */
+  echolocationStrength: number;
+  /** Toggle the wireframe debug cone drawn in front of each ray. */
+  showEchoCones: boolean;
 }
 
 /**

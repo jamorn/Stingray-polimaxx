@@ -3,6 +3,8 @@
  */
 import "./styles/main.css";
 
+import type * as THREE from "three";
+
 import { config, envSettings, resetConfig, resetEnvSettings } from "./config";
 
 import { setupScene, handleResize, type SceneBundle } from "./scene/setupScene";
@@ -28,13 +30,17 @@ import type GUI from "lil-gui";
 const MAX_FRAME_DELTA_MS = 50;
 
 /**
- * A single frame slower than this (≈ <30fps) is treated as a hitch — e.g. the
- * frame where a newly built mesh compiles its shader / uploads geometry — rather
- * than real elapsed time. On such a frame we render but do NOT advance motion,
- * so a ray can never "warp" forward trying to catch up after a stall. Keeping it
- * well above one 60fps frame (~16.7ms) leaves normal jitter untouched.
+ * A single frame slower than this (~200ms) is treated as a severe hitch — e.g.
+ * switching tabs, a driver reset, or a first-time shader compile — rather than
+ * real elapsed time. On such a frame we render but do NOT advance motion, so a
+ * ray can never "warp" forward trying to catch up after a long stall.
+ *
+ * Kept deliberately high: the OLD value (33ms ≈ 30fps) also froze *normal*
+ * 30–40fps frames on low-end / mobile hardware, making the animation stutter.
+ * Mildly slow frames are instead CAPPED at MAX_FRAME_DELTA_MS below, and only
+ * genuinely severe stalls skip the frame entirely.
  */
-const HITCH_FRAME_MS = 33;
+const HITCH_FRAME_MS = 200;
 
 /**
  * How long the loading overlay stays up after every ray has been built and all
@@ -94,23 +100,34 @@ class App {
     });
     this.modeToggle.setPreset(envSettings.preset);
 
-    this.gui = createGUI({
-      onPresetChange: (preset) => {
-        this.environment.applyPreset(preset);
-        this.modeToggle.setPreset(preset);
-        this.syncGUI();
+    // Keep the "Camera & Fog" sliders in sync while the user drags / pinches /
+    // scrolls the scene. `updateDisplay` is cheap and only touches the few
+    // controllers, so calling it on the input's change event is fine.
+    this.orbitInput.onChange = () => this.syncGUI();
+
+    this.gui = createGUI(
+      {
+        onPresetChange: (preset) => {
+          this.environment.applyPreset(preset);
+          this.modeToggle.setPreset(preset);
+          this.syncGUI();
+        },
+        onGridVisibilityChange: (visible) => {
+          this.environment.setGridVisible(visible);
+        },
+        onBodyStructureChange: () => this.rebuildSwarm(),
+        onBodyColorChange: (color) => updateBodyColor(this.materials, color),
+        onEyeColorChange: (color) => updateEyeColor(this.materials, color),
+        onTailColorChange: (color) => updateTailColor(this.materials, color),
+        onGlowChange: () =>
+          applyGlow(this.materials, envSettings.preset === "Daylight"),
+        onShowEchoConesChange: (visible) =>
+          this.swarm.forEach((ray) => ray.setEchoConeVisible(visible)),
+        onReset: () => this.resetAll(),
       },
-      onGridVisibilityChange: (visible) => {
-        this.environment.setGridVisible(visible);
-      },
-      onBodyStructureChange: () => this.rebuildSwarm(),
-      onBodyColorChange: (color) => updateBodyColor(this.materials, color),
-      onEyeColorChange: (color) => updateEyeColor(this.materials, color),
-      onTailColorChange: (color) => updateTailColor(this.materials, color),
-      onGlowChange: () =>
-        applyGlow(this.materials, envSettings.preset === "Daylight"),
-      onReset: () => this.resetAll(),
-    });
+      // Live camera/fog targets for the "Camera & Fog" folder.
+      { orbit: this.orbitInput, fog: this.bundle.scene.fog as THREE.Fog },
+    );
 
     // 1. Build every ray's mesh (all visible for now).
     this.buildSwarm();

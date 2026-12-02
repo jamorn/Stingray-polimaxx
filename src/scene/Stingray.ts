@@ -76,6 +76,31 @@ const _diff = new THREE.Vector3();
 const _inward = new THREE.Vector3();
 const _sepVec = new THREE.Vector3();
 
+// Scratch vectors for bat echolocation. Deliberately SEPARATE from the ones
+// above: `_targetPos` / `_inward` are still used later in the same update()
+// (orientation + bounds). Reusing them here would clobber their values and
+// corrupt steering/lookAt. These four are only touched inside the echo pass.
+const _echoForward = new THREE.Vector3();
+const _echoToOther = new THREE.Vector3();
+const _echoCross = new THREE.Vector3();
+const _echoAvoid = new THREE.Vector3();
+
+/**
+ * Distinct colors for the debug echo cones so it is easy to tell which cone
+ * belongs to which ray. Purely cosmetic — the detection maths never reads
+ * these. Indexed by the ray's spawn index, wrapping around for large swarms.
+ */
+const ECHO_CONE_COLORS = [
+  0x00ff88, // green
+  0xff5a5a, // red
+  0x5aa0ff, // blue
+  0xffd23f, // amber
+  0xc56bff, // purple
+  0x00e5e5, // cyan
+  0xff8c42, // orange
+  0x9dff3f, // lime
+] as const;
+
 export class Stingray implements SwarmMember {
   readonly group: THREE.Group;
   readonly radius: number;
@@ -92,6 +117,9 @@ export class Stingray implements SwarmMember {
   private readonly tailMesh: THREE.Mesh;
   private readonly tailInitPos: Float32Array;
   private readonly tailLen: number;
+
+  /** Optional wireframe debug cone visualising the echolocation detection volume. */
+  private echoCone: THREE.Mesh | null = null;
 
   private readonly initialPositions: Float32Array;
   private readonly eyeZPos: number;
@@ -165,6 +193,53 @@ export class Stingray implements SwarmMember {
     this.tailLen = built.tailLen;
     this.initialPositions = built.initialPositions;
     this.eyeZPos = built.eyeZPos;
+
+    this.buildEchoCone(index);
+  }
+
+  /**
+   * Builds the optional debug cone that visualises the forward detection
+   * volume used by {@link applyEcholocation}. It is parented to `mesh` (not
+   * `group`) so its local axes match the body's forward direction. Hidden
+   * unless `config.showEchoCones` is true. Owned per-instance and disposed in
+   * {@link dispose}. The cone colour is picked per-index so different rays are
+   * easy to tell apart when debugging.
+   */
+  private buildEchoCone(index: number): void {
+    const range = config.echolocationRange;
+    const radius = Math.tan(config.echolocationConeAngle) * range;
+    // Open-ended cone (no base cap) so it reads as a translucent "field".
+    const geo = new THREE.ConeGeometry(radius, range, 24, 1, true);
+    const color = ECHO_CONE_COLORS[index % ECHO_CONE_COLORS.length]!;
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.06,
+      wireframe: true,
+      depthWrite: false,
+    });
+    const cone = new THREE.Mesh(geo, mat);
+    // ConeGeometry points +Y with its tip toward +Y. Rotate so the tip points
+    // -Z locally (the body's forward is +Z after the -90° mesh rotation, and
+    // the detection logic treats +Z as forward), then the cone opens forward.
+    cone.rotation.x = -Math.PI / 2;
+    cone.rotation.z = Math.PI;
+    // Emit from the HEAD, not the body centre — like a bat's cry leaving the
+    // mouth, not the torso. `HEAD_Z` is the diamond's leading tip along local
+    // +Z (half-length 1.8, matching the shape's y-max). The cone is a child of
+    // `mesh`, so this local offset is scaled with the ray automatically. This
+    // is purely visual; the echolocation maths still measures centre-to-centre
+    // (unchanged, kept symmetric for the reciprocal rule).
+    const HEAD_Z = 1.8;
+    cone.position.set(0, 0, HEAD_Z + range / 2);
+    cone.visible = config.showEchoCones;
+    this.mesh.add(cone);
+    this.echoCone = cone;
+  }
+
+  /** Shows/hides the debug detection cone (GUI toggle). */
+  setEchoConeVisible(visible: boolean): void {
+    if (this.echoCone) this.echoCone.visible = visible;
   }
 
   /**
@@ -490,6 +565,13 @@ export class Stingray implements SwarmMember {
         .normalize();
     }
 
+    // Bat echolocation — the earlier, forward-only "see it coming" layer.
+    // Runs after separation (which only reacts once already close) and before
+    // the bounds/cohesion passes so the boundary stays the final authority.
+    if (config.enableBatEcholocation) {
+      this.applyEcholocation(allRays);
+    }
+
     // Soft cohesion so the swarm doesn't bunch up at the boundary
     const distFromCenter = this.group.position.length();
     const soft = config.bounds * 0.55;
@@ -587,6 +669,83 @@ export class Stingray implements SwarmMember {
   }
 
   /**
+   * Forward-sensing reciprocal avoidance, modelled on bat echolocation.
+   *
+   * For each neighbour inside a forward-facing cone:
+   *   1. Skip it if beyond `echolocationRange`.
+   *   2. Skip it if it lies outside `echolocationConeAngle` of the forward axis.
+   *   3. Decide which side it is on (cross product vs forward).
+   *   4. Steer to the OPPOSITE side (reciprocal rule), so two rays meeting
+   *      head-on dodge in opposite directions instead of the same way.
+   *
+   * Steering urgency scales quadratically with proximity (near rays swerve
+   * hard, distant ones barely react). Only the XZ heading is adjusted — the
+   * vertical component is left to the existing motion logic. All maths uses
+   * the dedicated `_echo*` scratch vectors, never `_targetPos` / `_inward`,
+   * which bounds + orientation still rely on later in the same update().
+   *
+   * Side convention: the body's forward is local +Z. `cross(forward, toOther).y`
+   * is negative when the neighbour is to the right in a right-handed Y-up
+   * frame, so we steer left, and vice versa.
+   */
+  private applyEcholocation(allRays: readonly SwarmMember[]): void {
+    // Forward axis in world space (body moves along local +Z after translateZ).
+    _echoForward
+      .set(0, 0, 1)
+      .applyQuaternion(this.group.quaternion)
+      .normalize();
+
+    const cosLimit = Math.cos(config.echolocationConeAngle);
+    const myPos = this.group.position;
+    let steerX = 0;
+    let steerZ = 0;
+
+    for (const other of allRays) {
+      if (other === this) continue;
+
+      _echoToOther.subVectors(other.group.position, myPos);
+      const dist = _echoToOther.length();
+      if (dist < 1e-3 || dist > config.echolocationRange) continue;
+
+      // Unit vector toward the neighbour, then "is it in front of me?".
+      _echoToOther.multiplyScalar(1 / dist);
+      const cosAngle = _echoForward.dot(_echoToOther);
+      if (cosAngle < cosLimit) continue;
+
+      // Which side? cross(forward, toOther).y
+      _echoCross.crossVectors(_echoForward, _echoToOther);
+      let side: number;
+      if (Math.abs(_echoCross.y) < 1e-4) {
+        // Neighbour is essentially dead ahead — pick a stable deterministic
+        // side from the lateral offset so two rays in the same situation don't
+        // jitter between choices.
+        side = other.group.position.x >= myPos.x ? -1 : 1;
+      } else {
+        side = _echoCross.y > 0 ? 1 : -1;
+      }
+
+      // Dodge direction: line-of-sight rotated 90° in the XZ plane, flipped to
+      // the chosen side. Pitch-independent, stable.
+      _echoAvoid.set(-_echoToOther.z, 0, _echoToOther.x);
+      if (_echoAvoid.lengthSq() < 1e-6) continue;
+      _echoAvoid.normalize().multiplyScalar(side);
+
+      // Quadratic urgency: 0 at the range edge, 1 at contact.
+      const urgency = 1 - dist / config.echolocationRange;
+      const w = config.echolocationStrength * urgency * urgency;
+      steerX += _echoAvoid.x * w;
+      steerZ += _echoAvoid.z * w;
+    }
+
+    if (steerX !== 0 || steerZ !== 0) {
+      this.targetDirection.x += steerX;
+      this.targetDirection.z += steerZ;
+      // Altitude is intentionally untouched by the echo pass.
+      this.targetDirection.normalize();
+    }
+  }
+
+  /**
    * Bends the cone sideways with a smoothstep envelope, so the base is
    * rigid and the tip whips. Normals are refreshed on a staggered cadence.
    */
@@ -628,5 +787,11 @@ export class Stingray implements SwarmMember {
     this.mesh.geometry.dispose();
     this.eyeL.geometry.dispose();
     this.tailMesh.geometry.dispose();
+    // The debug echo cone is per-instance (geometry + material), so free both.
+    if (this.echoCone) {
+      this.echoCone.geometry.dispose();
+      (this.echoCone.material as THREE.Material).dispose();
+      this.echoCone = null;
+    }
   }
 }

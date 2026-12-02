@@ -64,6 +64,18 @@ export const config: StingrayConfig = {
   // Separation (boid-like avoidance)
   separationDist: 30,
   separationForce: 0.12,
+
+  // Bat echolocation — forward-sensing reciprocal avoidance (see Stingray.ts).
+  enableBatEcholocation: true,
+  echolocationConeAngle: Math.PI / 3,
+  /**
+   * Forward detection range. Set slightly above `separationDist` (30) so rays
+   * begin steering around each other *before* the omni-directional fallback
+   * kicks in — giving them more time to commit to a side (per user request).
+   */
+  echolocationRange: 40,
+  echolocationStrength: 0.08,
+  showEchoCones: false,
 };
 
 /**
